@@ -15,11 +15,13 @@ ROLE_PERMISSIONS = {
     Role.OWNER: ["*"],
     Role.ADMIN: [
         "users:read",
+        "audit:read",
         "users:manage",
         "documents:read",
         "documents:write",
         "documents:delete",
         "chat:use",
+        "agent:approve",
     ],
     Role.MEMBER: [
         "documents:read",
@@ -31,7 +33,7 @@ ROLE_PERMISSIONS = {
 def check_user_permission(user, permission: str) -> bool:
     try:
         role = Role(user.role)
-    except ValueError:
+    except (ValueError, TypeError):
         return False
 
     permissions = ROLE_PERMISSIONS.get(role, [])

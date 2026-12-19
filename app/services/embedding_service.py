@@ -11,37 +11,44 @@ def get_embedding_client():
     return genai.Client(api_key=settings.GEMINI_API_KEY)
 
 
-def generate_embedding(text: str, is_query: bool = False) -> list[float]:
-    if not text or not text.strip():
-        raise ValueError("Text cannot be empty")
+def generate_embeddings(
+    texts: list[str],
+    is_query: bool = False,
+) -> list[list[float]]:
+    if not texts or any(not text or not text.strip() for text in texts):
+        raise ValueError("Texts cannot be empty")
 
-    client = get_embedding_client()
+    if len(texts) > 100:
+        raise ValueError("Maximum 100 texts per embedding request")
 
     if is_query:
-        formatted_text = f"task: search result | query: {text}"
+        contents = [f"task: search result | query: {text}" for text in texts]
     else:
-        formatted_text = f"title: none | text: {text}"
+        contents = [f"title: none | text: {text}" for text in texts]
 
-    response = client.models.embed_content(
+    response = get_embedding_client().models.embed_content(
         model=settings.EMBEDDING_MODEL,
-        contents=formatted_text,
+        contents=contents,
         config=types.EmbedContentConfig(
             output_dimensionality=settings.EMBEDDING_DIMENSIONS
         ),
     )
 
-    if not response.embeddings:
-        raise ValueError("Gemini returned no embeddings")
+    if not response.embeddings or len(response.embeddings) != len(texts):
+        raise ValueError("Gemini returned an invalid number of embeddings")
 
-    embedding = response.embeddings[0].values
+    results = []
 
-    if not embedding:
-        raise ValueError("Empty embedding returned by Gemini")
+    for item in response.embeddings:
+        embedding = item.values
 
-    if len(embedding) != settings.EMBEDDING_DIMENSIONS:
-        raise ValueError(
-            f"Expected {settings.EMBEDDING_DIMENSIONS} dimensions, "
-            f"got {len(embedding)}"
-        )
+        if not embedding or len(embedding) != settings.EMBEDDING_DIMENSIONS:
+            raise ValueError("Invalid embedding dimensions returned by Gemini")
 
-    return list(embedding)
+        results.append(list(embedding))
+
+    return results
+
+
+def generate_embedding(text: str, is_query: bool = False) -> list[float]:
+    return generate_embeddings([text], is_query=is_query)[0]

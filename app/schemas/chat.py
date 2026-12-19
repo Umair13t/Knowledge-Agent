@@ -9,6 +9,7 @@ class ChatSearchRequest(BaseModel):
 class RetrievedChunk(BaseModel):
     chunk_id: str
     document_id: str
+    filename: str
     chunk_index: int
     content: str
     similarity: float
@@ -29,6 +30,7 @@ class Citation(BaseModel):
     filename: str
     chunk_index: int
     similarity: float
+    source_label: str
 
 
 class ChatAskResponse(BaseModel):

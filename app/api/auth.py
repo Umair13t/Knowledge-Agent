@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -7,13 +7,17 @@ from app.models.organization import Organization
 from app.models.user import User
 from app.schemas.auth import RegisterRequest, LoginRequest, TokenResponse
 from app.core.security import hash_password, verify_password, create_access_token
+from app.services.audit_service import record_audit_event
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 @router.post("/register", response_model=TokenResponse)
-def register(data: RegisterRequest, db: Session = Depends(get_db)):
-
+def register(
+    data: RegisterRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     organization = db.scalar(
         select(Organization).where(Organization.slug == data.organization_slug)
     )
@@ -21,46 +25,113 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
     if not organization:
         raise HTTPException(404, "Organization not found")
 
+    email = str(data.email).lower()
+
     existing_user = db.scalar(
         select(User).where(
-            User.organization_id == organization.id, User.email == data.email
+            User.organization_id == organization.id,
+            User.email == email,
         )
     )
 
     if existing_user:
+        record_audit_event(
+            db,
+            organization.id,
+            None,
+            "auth.register",
+            "denied",
+            "user",
+            None,
+            {"reason": "email_already_registered"},
+            request,
+        )
+        db.commit()
         raise HTTPException(409, "Email already registered")
 
     user = User(
         organization_id=organization.id,
         name=data.name,
-        email=str(data.email).lower(),
+        email=email,
         password_hash=hash_password(data.password),
     )
 
     db.add(user)
+    db.flush()
+
+    record_audit_event(
+        db,
+        organization.id,
+        user.id,
+        "auth.register",
+        "success",
+        "user",
+        str(user.id),
+        {"email": email},
+        request,
+    )
+
     db.commit()
     db.refresh(user)
 
     token = create_access_token(str(user.id), str(user.organization_id))
-
     return TokenResponse(access_token=token)
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(data: LoginRequest, db: Session = Depends(get_db)):
-
-    user = db.scalar(
-        select(User)
-        .join(Organization)
-        .where(
-            Organization.slug == data.organization_slug,
-            User.email == str(data.email).lower(),
-        )
+def login(
+    data: LoginRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    organization = db.scalar(
+        select(Organization).where(Organization.slug == data.organization_slug)
     )
 
-    if not user or not verify_password(data.password, user.password_hash):
+    user = None
+    if organization:
+        user = db.scalar(
+            select(User).where(
+                User.organization_id == organization.id,
+                User.email == str(data.email).lower(),
+            )
+        )
+
+    valid_credentials = (
+        user is not None
+        and verify_password(data.password, user.password_hash)
+        and user.is_active
+    )
+
+    if not valid_credentials:
+        if organization:
+            record_audit_event(
+                db,
+                organization.id,
+                None,
+                "auth.login",
+                "denied",
+                "user",
+                None,
+                {"reason": "invalid_credentials_or_inactive_account"},
+                request,
+            )
+            db.commit()
+
         raise HTTPException(401, "Invalid credentials")
 
-    token = create_access_token(str(user.id), str(user.organization_id))
+    record_audit_event(
+        db,
+        organization.id,
+        user.id,
+        "auth.login",
+        "success",
+        "user",
+        str(user.id),
+        {},
+        request,
+    )
+    db.commit()
 
+    token = create_access_token(str(user.id), str(user.organization_id))
     return TokenResponse(access_token=token)

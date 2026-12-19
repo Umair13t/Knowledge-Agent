@@ -1,9 +1,14 @@
+import re
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
 from app.rag.retriever import retrieve_relevant_chunks
 from app.services.llm_service import generate_answer
+
+NO_ANSWER = "I could not find this information " "in the available company documents."
+
+CITATION_PATTERN = re.compile(r"\[S(\d+)\]")
 
 
 def generate_rag_answer(
@@ -22,36 +27,25 @@ def generate_rag_answer(
     )
 
     if not chunks:
-        return {
-            "answer": (
-                "I could not find this information "
-                "in the available company documents."
-            ),
-            "citations": [],
-        }
+        return {"answer": NO_ANSWER, "citations": []}
 
     context_parts = []
-    citations = []
+    source_map = {}
 
     for index, chunk in enumerate(chunks, start=1):
-        source_label = f"S{index}"
+        label = f"S{index}"
+        source_map[label] = {
+            "source_label": label,
+            "document_id": chunk["document_id"],
+            "filename": chunk["filename"],
+            "chunk_index": chunk["chunk_index"],
+            "similarity": chunk["similarity"],
+        }
 
-        context_parts.append(f"""
-[{source_label}]
-Filename: {chunk['filename']}
-Document ID: {chunk['document_id']}
-Chunk Index: {chunk['chunk_index']}
-Content:
-{chunk['content']}
-""")
-
-        citations.append(
-            {
-                "document_id": chunk["document_id"],
-                "filename": chunk["filename"],
-                "chunk_index": chunk["chunk_index"],
-                "similarity": chunk["similarity"],
-            }
+        context_parts.append(
+            f"[{label}]\n"
+            f"Filename: {chunk['filename']}\n"
+            f"Content:\n{chunk['content']}"
         )
 
     context = "\n\n".join(context_parts)
@@ -59,14 +53,30 @@ Content:
     answer = generate_answer(
         question=question,
         context=context,
+    ).strip()
+
+    if answer == NO_ANSWER:
+        return {"answer": NO_ANSWER, "citations": []}
+
+    mentioned_labels = set(CITATION_PATTERN.findall(answer))
+    valid_labels = {label for label in mentioned_labels if f"S{label}" in source_map}
+
+    # Reject answers without at least one valid source citation.
+    if not valid_labels:
+        return {"answer": NO_ANSWER, "citations": []}
+
+    # Remove fabricated or invalid source references.
+    answer = CITATION_PATTERN.sub(
+        lambda match: match.group(0) if f"S{match.group(1)}" in source_map else "",
+        answer,
     )
 
-    if answer.strip() == (
-        "I could not find this information " "in the available company documents."
-    ):
-        citations = []
+    citations = [
+        source_map[f"S{index}"]
+        for index in sorted((int(label) for label in valid_labels))
+    ]
 
     return {
-        "answer": answer,
+        "answer": answer.strip(),
         "citations": citations,
     }

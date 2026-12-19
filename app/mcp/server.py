@@ -3,6 +3,7 @@ from uuid import UUID
 import jwt
 from sqlalchemy import select
 from mcp.server.fastmcp import FastMCP
+from app.models.outbox_event import OutboxEvent
 
 from app.db.session import SessionLocal
 from app.models.document import Document
@@ -10,7 +11,7 @@ from app.models.document_chunk import DocumentChunk
 from app.models.organization import Organization
 from app.models.user import User
 from app.rag.retriever import retrieve_relevant_chunks
-from app.services.document_storage import delete_document_file
+from app.services.audit_service import record_audit_event
 
 from app.core.security import decode_access_token
 from app.core.permissions import check_user_permission
@@ -20,9 +21,11 @@ mcp = FastMCP("Company Knowledge Agent")
 
 
 def authenticate_mcp_user(access_token: str, permission: str, db):
+    if not access_token or not access_token.strip():
+        raise ValueError("Access token is required")
+
     try:
         payload = decode_access_token(access_token)
-
         user_id = UUID(payload["sub"])
         organization_id = UUID(payload["organization_id"])
 
@@ -36,13 +39,65 @@ def authenticate_mcp_user(access_token: str, permission: str, db):
         )
     )
 
-    if not user:
+    if user is None:
         raise ValueError("Authenticated user not found")
 
+    if not user.is_active:
+        record_audit_event(
+            db=db,
+            organization_id=user.organization_id,
+            actor_user_id=user.id,
+            action="mcp.access",
+            status="denied",
+            resource_type="mcp_tool",
+            resource_id=permission,
+            details={"reason": "inactive_account"},
+        )
+        db.commit()
+        raise PermissionError("User account is inactive")
+
     if not check_user_permission(user, permission):
+        record_audit_event(
+            db=db,
+            organization_id=user.organization_id,
+            actor_user_id=user.id,
+            action="mcp.access",
+            status="denied",
+            resource_type="mcp_tool",
+            resource_id=permission,
+            details={"reason": "permission_denied"},
+        )
+        db.commit()
         raise PermissionError("Permission denied")
 
     return user
+
+
+def log_mcp_audit(
+    db,
+    user,
+    action: str,
+    status: str,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    details: dict | None = None,
+    commit: bool = True,
+):
+    audit_log = record_audit_event(
+        db=db,
+        organization_id=user.organization_id,
+        actor_user_id=user.id,
+        action=action,
+        status=status,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        details=details or {},
+    )
+
+    if commit:
+        db.commit()
+
+    return audit_log
 
 
 @mcp.tool()
@@ -68,6 +123,14 @@ def search_company_documents(
             organization_id=user.organization_id,
             query=query,
             top_k=top_k,
+        )
+
+        log_mcp_audit(
+            db,
+            user,
+            "mcp.document.search",
+            "success",
+            details={"result_count": len(results), "top_k": top_k},
         )
 
         return {
@@ -105,7 +168,26 @@ def get_document_details(
         )
 
         if not document:
+            log_mcp_audit(
+                db,
+                user,
+                "mcp.document.details",
+                "failure",
+                "document",
+                str(doc_id),
+                {"reason": "document_not_found"},
+            )
             return {"error": "Document not found"}
+
+        log_mcp_audit(
+            db,
+            user,
+            "mcp.document.details",
+            "success",
+            "document",
+            str(document.id),
+            {"filename": document.filename},
+        )
 
         return {
             "document_id": str(document.id),
@@ -148,6 +230,19 @@ def list_company_documents(
 
         documents = (
             query.order_by(Document.created_at.desc()).offset(offset).limit(limit).all()
+        )
+
+        log_mcp_audit(
+            db,
+            user,
+            "mcp.document.list",
+            "success",
+            details={
+                "total": total,
+                "returned": len(documents),
+                "limit": limit,
+                "offset": offset,
+            },
         )
 
         return {
@@ -202,6 +297,15 @@ def get_document_chunks(
         )
 
         if not document:
+            log_mcp_audit(
+                db,
+                user,
+                "mcp.document.chunks",
+                "failure",
+                "document",
+                str(doc_id),
+                {"reason": "document_not_found"},
+            )
             return {"error": "Document not found"}
 
         chunks = (
@@ -210,6 +314,16 @@ def get_document_chunks(
             .order_by(DocumentChunk.chunk_index.asc())
             .limit(limit)
             .all()
+        )
+
+        log_mcp_audit(
+            db,
+            user,
+            "mcp.document.chunks",
+            "success",
+            "document",
+            str(doc_id),
+            {"chunks_returned": len(chunks), "limit": limit},
         )
 
         return {
@@ -261,13 +375,43 @@ def delete_company_document(
         storage_key = document.storage_key
         filename = document.filename
 
+        audit_log = log_mcp_audit(
+            db,
+            user,
+            "mcp.document.delete",
+            "success",
+            "document",
+            str(doc_id),
+            {
+                "filename": filename,
+                "file_cleanup": "pending",
+            },
+            commit=False,
+        )
+        db.add(
+            OutboxEvent(
+                event_type="file.cleanup",
+                payload={
+                    "storage_key": storage_key,
+                    "document_id": str(doc_id),
+                },
+                status="pending",
+            )
+        )
+
         db.delete(document)
         db.commit()
 
         try:
             delete_document_file(storage_key)
+            audit_log.details = {
+                **(audit_log.details or {}),
+                "file_cleanup": "completed",
+            }
+            db.commit()
             file_deleted = True
         except OSError:
+            db.rollback()
             file_deleted = False
 
         return {
@@ -275,7 +419,7 @@ def delete_company_document(
             "document_id": str(doc_id),
             "filename": filename,
             "database_deleted": True,
-            "file_deleted": file_deleted,
+            "file_cleanup": "queued",
         }
     except Exception:
         db.rollback()

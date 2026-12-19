@@ -1,14 +1,27 @@
 from pathlib import Path
 from uuid import UUID
-
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from sqlalchemy import select
+from app.models.outbox_event import OutboxEvent
+from datetime import datetime, timezone
+from typing import Literal
+from app.models.outbox_event import OutboxEvent
+from fastapi import Request
+from app.services.audit_service import record_audit_event
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    Query,
+)
+from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.permissions import require_permission
 from app.db.session import get_db
 from app.models.document import Document
+from app.models.document_processing_job import DocumentProcessingJob
 from app.models.user import User
 from app.schemas.document import DocumentResponse
 from app.services.document_hash import calculate_sha256
@@ -18,13 +31,14 @@ from app.services.document_storage import (
     save_document,
     delete_document_file,
 )
-from app.services.document_processor import process_document
+from app.tasks.document_tasks import process_document_task
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
 
 @router.post("/", response_model=DocumentResponse, status_code=201)
 async def upload_document(
+    request: Request,
     file: UploadFile = File(...),
     user: User = Depends(require_permission("documents:write")),
     db: Session = Depends(get_db),
@@ -83,11 +97,48 @@ async def upload_document(
         content_type=file_data["content_type"],
         file_size=file_data["file_size"],
         sha256=sha256,
-        status="uploaded",
+        status="queued",
     )
 
     try:
         db.add(document)
+        db.flush()
+
+        job = DocumentProcessingJob(
+            organization_id=user.organization_id,
+            document_id=document.id,
+            status="queued",
+        )
+
+        db.add(job)
+        db.flush()
+
+        job.task_id = str(job.id)
+
+        outbox_event = OutboxEvent(
+            event_type="document.process",
+            payload={
+                "job_id": str(job.id),
+            },
+            status="pending",
+        )
+
+        db.add(outbox_event)
+        record_audit_event(
+            db,
+            user.organization_id,
+            user.id,
+            "document.upload",
+            "success",
+            "document",
+            str(document.id),
+            {
+                "filename": document.filename,
+                "file_size": document.file_size,
+                "job_id": str(job.id),
+            },
+            request,
+        )
         db.commit()
         db.refresh(document)
 
@@ -97,36 +148,66 @@ async def upload_document(
 
         if "uq_documents_org_sha256" in str(exc.orig):
             raise HTTPException(
-                409,
-                "This document has already been uploaded",
+                status_code=409,
+                detail="This document has already been uploaded",
             ) from exc
 
-        raise HTTPException(500, "Document could not be saved") from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Document could not be saved",
+        ) from exc
 
     except Exception as exc:
         db.rollback()
         delete_document_file(file_data["storage_key"])
-        raise HTTPException(
-            500,
-            "Document could not be saved",
-        ) from exc
 
-    # 8. Process document through RAG pipeline
-    document = process_document(db, document)
+        raise HTTPException(
+            status_code=500,
+            detail="Document processing job could not be created",
+        ) from exc
 
     return document
 
 
-@router.get("/", response_model=list[DocumentResponse])
+@router.get("/")
 def list_documents(
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=255),
+    status_filter: str | None = Query(default=None, alias="status"),
+    sort_order: Literal["asc", "desc"] = "desc",
     user: User = Depends(require_permission("documents:read")),
     db: Session = Depends(get_db),
 ):
-    return db.scalars(
+    filters = [Document.organization_id == user.organization_id]
+
+    if search and search.strip():
+        filters.append(Document.filename.ilike(f"%{search.strip()}%"))
+
+    if status_filter:
+        filters.append(Document.status == status_filter)
+
+    total = db.scalar(select(func.count(Document.id)).where(*filters)) or 0
+
+    ordering = (
+        Document.created_at.asc() if sort_order == "asc" else Document.created_at.desc()
+    )
+
+    documents = db.scalars(
         select(Document)
-        .where(Document.organization_id == user.organization_id)
-        .order_by(Document.created_at.desc())
+        .where(*filters)
+        .order_by(ordering, Document.id)
+        .offset(offset)
+        .limit(limit)
     ).all()
+
+    return {
+        "items": documents,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(documents) < total,
+    }
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
@@ -151,6 +232,7 @@ def get_document(
 @router.delete("/{document_id}")
 def remove_document(
     document_id: UUID,
+    request: Request,
     user: User = Depends(require_permission("documents:delete")),
     db: Session = Depends(get_db),
 ):
@@ -165,15 +247,58 @@ def remove_document(
         raise HTTPException(404, "Document not found")
 
     storage_key = document.storage_key
-
+    audit_log = record_audit_event(
+        db,
+        user.organization_id,
+        user.id,
+        "document.delete",
+        "success",
+        "document",
+        str(document.id),
+        {
+            "filename": document.filename,
+            "file_cleanup": "pending",
+        },
+        request,
+    )
     try:
+        audit_log.details = {
+            **(audit_log.details or {}),
+            "file_cleanup": "queued",
+        }
+
+        db.add(
+            OutboxEvent(
+                event_type="file.cleanup",
+                payload={
+                    "storage_key": storage_key,
+                    "document_id": str(document.id),
+                },
+                status="pending",
+            )
+        )
         db.delete(document)
         db.commit()
-
-    except Exception:
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(500, "Document deletion failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Document deletion failed",
+        ) from exc
 
-    delete_document_file(storage_key)
+    try:
+        delete_document_file(storage_key)
+        audit_log.details = {
+            **(audit_log.details or {}),
+            "file_cleanup": "completed",
+        }
+        db.commit()
+        return {"message": "Document deleted successfully"}
 
-    return {"message": "Document deleted successfully"}
+    except OSError:
+        db.rollback()
+        return {
+            "message": "Document deleted successfully",
+            "document_id": str(document.id),
+            "file_cleanup": "queued",
+        }

@@ -5,6 +5,7 @@ import sys
 import os
 from pathlib import Path
 
+from app.core.config import settings
 from langgraph.types import interrupt
 from langchain_core.runnables import RunnableConfig
 from mcp import ClientSession, StdioServerParameters
@@ -226,16 +227,16 @@ async def action_node(
                 "error": None,
             }
 
-    # Connect to MCP only after approval for deletion.
+    # Common MCP execution for read-only tools and approved deletion.
     server_params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "app.mcp.server"],
         cwd=str(PROJECT_ROOT),
         env={
             **os.environ,
-            "DATABASE_URL": os.environ["DATABASE_URL"],
-            "JWT_SECRET_KEY": os.environ["JWT_SECRET_KEY"],
-            "GEMINI_API_KEY": os.environ["GEMINI_API_KEY"],
+            "DATABASE_URL": settings.DATABASE_URL,
+            "JWT_SECRET_KEY": settings.JWT_SECRET_KEY,
+            "GEMINI_API_KEY": settings.GEMINI_API_KEY,
         },
     )
 
@@ -248,13 +249,13 @@ async def action_node(
                 available_names = {tool.name for tool in available.tools}
 
                 if tool_name not in available_names:
-                    raise ValueError(f"MCP tool unavailable: {tool_name}")
+                    raise ValueError("Requested MCP tool is unavailable")
 
                 if (
                     tool_name not in READ_ONLY_TOOLS
                     and tool_name != "delete_company_document"
                 ):
-                    raise ValueError("Tool is not authorized for execution")
+                    raise PermissionError("Tool execution is not authorized")
 
                 arguments["access_token"] = access_token
 
@@ -278,9 +279,13 @@ async def action_node(
                     "error": None,
                 }
 
-    except Exception as exc:
+    except Exception:
         logger.exception("MCP action execution failed")
+
         return {
             "answer": "The requested action could not be completed.",
-            "error": str(exc),
+            "tool_result": None,
+            "approval_required": False,
+            "approval_decision": None,
+            "error": "MCP tool execution failed",
         }
