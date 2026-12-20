@@ -2,11 +2,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_current_user
+from app.core.security import (
+    create_access_token,
+    hash_password,
+    verify_password,
+)
 from app.db.session import get_db
 from app.models.organization import Organization
 from app.models.user import User
-from app.schemas.auth import RegisterRequest, LoginRequest, TokenResponse
-from app.core.security import hash_password, verify_password, create_access_token
+from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse
+from app.schemas.users import UserResponse
 from app.services.audit_service import record_audit_event
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -76,6 +82,13 @@ def register(
 
     token = create_access_token(str(user.id), str(user.organization_id))
     return TokenResponse(access_token=token)
+
+
+@router.get("/me", response_model=UserResponse)
+def get_me(
+    current_user: User = Depends(get_current_user),
+):
+    return current_user
 
 
 @router.post("/login", response_model=TokenResponse)

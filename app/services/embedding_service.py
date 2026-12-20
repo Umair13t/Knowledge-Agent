@@ -21,26 +21,29 @@ def generate_embeddings(
     if len(texts) > 100:
         raise ValueError("Maximum 100 texts per embedding request")
 
-    if is_query:
-        contents = [f"task: search result | query: {text}" for text in texts]
-    else:
-        contents = [f"title: none | text: {text}" for text in texts]
-
-    response = get_embedding_client().models.embed_content(
-        model=settings.EMBEDDING_MODEL,
-        contents=contents,
-        config=types.EmbedContentConfig(
-            output_dimensionality=settings.EMBEDDING_DIMENSIONS
-        ),
-    )
-
-    if not response.embeddings or len(response.embeddings) != len(texts):
-        raise ValueError("Gemini returned an invalid number of embeddings")
-
+    client = get_embedding_client()
     results = []
 
-    for item in response.embeddings:
-        embedding = item.values
+    for text in texts:
+        if is_query:
+            content = f"task: search result | query: {text}"
+        else:
+            content = f"title: none | text: {text}"
+
+        response = client.models.embed_content(
+            model=settings.EMBEDDING_MODEL,
+            contents=content,
+            config=types.EmbedContentConfig(
+                output_dimensionality=settings.EMBEDDING_DIMENSIONS
+            ),
+        )
+
+        if not response.embeddings or len(response.embeddings) != 1:
+            raise ValueError(
+                "Gemini returned an invalid number of embeddings " "for a single input"
+            )
+
+        embedding = response.embeddings[0].values
 
         if not embedding or len(embedding) != settings.EMBEDDING_DIMENSIONS:
             raise ValueError("Invalid embedding dimensions returned by Gemini")
